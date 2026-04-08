@@ -1,0 +1,1049 @@
+diff --git a/clang-tools-extra/clangd/CodeCompletionStrings.cpp b/clang-tools-extra/clangd/CodeCompletionStrings.cpp
+index 9c4241b54..0aac7cd8b 100644
+--- a/clang-tools-extra/clangd/CodeCompletionStrings.cpp
++++ b/clang-tools-extra/clangd/CodeCompletionStrings.cpp
+@@ -19,6 +19,12 @@
+ #include "llvm/Support/Compiler.h"
+ #include "llvm/Support/JSON.h"
+ #include "llvm/Support/raw_ostream.h"
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
+ #include <limits>
+ #include <utility>
+ 
+@@ -83,8 +89,186 @@ bool shouldPatchPlaceholder0(CodeCompletionResult::ResultKind ResultKind,
+   return true;
+ }
+ 
++#ifdef _WIN32
++bool hasUTF8BOM(llvm::StringRef Text) {
++  return Text.starts_with("\xEF\xBB\xBF");
++}
++
++std::optional<std::wstring> decodeText(UINT CodePage, llvm::StringRef Bytes) {
++  if (Bytes.empty())
++    return std::wstring();
++  if (Bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
++    return std::nullopt;
++  int WideLen = ::MultiByteToWideChar(CodePage, MB_ERR_INVALID_CHARS,
++                                      Bytes.data(),
++                                      static_cast<int>(Bytes.size()), nullptr,
++                                      0);
++  if (WideLen <= 0)
++    return std::nullopt;
++  std::wstring Wide(static_cast<size_t>(WideLen), L'\0');
++  WideLen = ::MultiByteToWideChar(CodePage, MB_ERR_INVALID_CHARS, Bytes.data(),
++                                  static_cast<int>(Bytes.size()), Wide.data(),
++                                  static_cast<int>(Wide.size()));
++  if (WideLen <= 0)
++    return std::nullopt;
++  return Wide;
++}
++
++std::optional<std::string> encodeUTF8(const std::wstring &Wide) {
++  if (Wide.empty())
++    return std::string();
++  if (Wide.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
++    return std::nullopt;
++  int UTF8Len =
++      ::WideCharToMultiByte(CP_UTF8, 0, Wide.data(),
++                            static_cast<int>(Wide.size()), nullptr, 0, nullptr,
++                            nullptr);
++  if (UTF8Len <= 0)
++    return std::nullopt;
++  std::string UTF8(static_cast<size_t>(UTF8Len), '\0');
++  UTF8Len = ::WideCharToMultiByte(CP_UTF8, 0, Wide.data(),
++                                  static_cast<int>(Wide.size()), UTF8.data(),
++                                  static_cast<int>(UTF8.size()), nullptr,
++                                  nullptr);
++  if (UTF8Len <= 0)
++    return std::nullopt;
++  return UTF8;
++}
++
++std::optional<std::string> convertCP936ToUTF8(llvm::StringRef Bytes) {
++  auto Wide = decodeText(936, Bytes);
++  if (!Wide)
++    return std::nullopt;
++  return encodeUTF8(*Wide);
++}
++
++struct TextStats {
++  unsigned CJK = 0;
++  unsigned Suspicious = 0;
++  unsigned Replacement = 0;
++};
++
++TextStats analyzeUTF8Text(llvm::StringRef UTF8) {
++  TextStats Stats;
++  auto Wide = decodeText(CP_UTF8, UTF8);
++  if (!Wide)
++    return Stats;
++  for (wchar_t Ch : *Wide) {
++    unsigned Code = static_cast<unsigned>(Ch);
++    if ((Code >= 0x3400 && Code <= 0x4DBF) ||
++        (Code >= 0x4E00 && Code <= 0x9FFF) ||
++        (Code >= 0xF900 && Code <= 0xFAFF)) {
++      ++Stats.CJK;
++      continue;
++    }
++    if (Code == 0xFFFD) {
++      ++Stats.Replacement;
++      ++Stats.Suspicious;
++      continue;
++    }
++    if ((Code >= 0x02B0 && Code <= 0x02FF) ||
++        (Code >= 0x0370 && Code <= 0x03FF) ||
++        (Code >= 0x0400 && Code <= 0x052F)) {
++      ++Stats.Suspicious;
++    }
++  }
++  return Stats;
++}
++
++std::string repairDocumentationEncodingImpl(llvm::StringRef Doc) {
++  if (Doc.empty() || Doc.contains('\0') || hasUTF8BOM(Doc))
++    return Doc.str();
++  if (!llvm::json::isUTF8(Doc)) {
++    if (auto Converted = convertCP936ToUTF8(Doc))
++      return *Converted;
++    return llvm::json::fixUTF8(Doc);
++  }
++  auto Converted = convertCP936ToUTF8(Doc);
++  if (!Converted)
++    return Doc.str();
++  TextStats Original = analyzeUTF8Text(Doc);
++  TextStats Candidate = analyzeUTF8Text(*Converted);
++  if ((Original.Replacement > 0 ||
++       (Original.Suspicious > 0 && Candidate.CJK >= 2)) &&
++      Candidate.CJK > Original.CJK)
++    return *Converted;
++  return Doc.str();
++}
++
++std::string formatRecoveredCommentText(llvm::StringRef CommentText) {
++  std::string Result;
++  auto AppendLine = [&](llvm::StringRef Line) {
++    Line = Line.rtrim("\r");
++    if (!Result.empty())
++      Result += "\n";
++    Result += Line.str();
++  };
++
++  if (CommentText.starts_with("//")) {
++    llvm::StringRef Line, Rest = CommentText;
++    while (true) {
++      std::tie(Line, Rest) = Rest.split('\n');
++      Line = Line.ltrim(" \t");
++      if (Line.starts_with("//")) {
++        Line = Line.drop_front(2);
++        if (!Line.empty() && (Line.front() == '/' || Line.front() == '!'))
++          Line = Line.drop_front();
++        Line = Line.ltrim(" \t");
++      }
++      AppendLine(Line);
++      if (Rest.empty())
++        break;
++    }
++    return Result;
++  }
++
++  if (CommentText.starts_with("/*")) {
++    CommentText = CommentText.drop_front(2);
++    if (CommentText.ends_with("*/"))
++      CommentText = CommentText.drop_back(2);
++    llvm::StringRef Line, Rest = CommentText;
++    while (true) {
++      std::tie(Line, Rest) = Rest.split('\n');
++      Line = Line.ltrim(" \t\r");
++      if (Line.starts_with("*")) {
++        Line = Line.drop_front();
++        Line = Line.ltrim(" \t");
++      }
++      AppendLine(Line);
++      if (Rest.empty())
++        break;
++    }
++    return Result;
++  }
++
++  return CommentText.str();
++}
++
++std::optional<std::string>
++recoverDocumentationFromRawComment(const RawComment &RC,
++                                  const SourceManager &SM) {
++  llvm::StringRef Raw = RC.getRawText(SM);
++  if (Raw.empty() || hasUTF8BOM(Raw))
++    return std::nullopt;
++  auto Converted = convertCP936ToUTF8(Raw);
++  if (!Converted)
++    return std::nullopt;
++  return formatRecoveredCommentText(*Converted);
++}
++#endif
++
+ } // namespace
+ 
++std::string repairDocumentationEncoding(llvm::StringRef Doc) {
++#ifdef _WIN32
++  return repairDocumentationEncodingImpl(Doc);
++#else
++  if (!llvm::json::isUTF8(Doc))
++    return llvm::json::fixUTF8(Doc);
++  return Doc.str();
++#endif
++}
++
+ std::string getDocComment(const ASTContext &Ctx,
+                           const CodeCompletionResult &Result,
+                           bool CommentsFromHeaders) {
+@@ -154,9 +338,23 @@ std::string getDeclComment(const ASTContext &Ctx, const NamedDecl &Decl) {
+       return "";
+   }
+ 
++#ifdef _WIN32
++  Doc = repairDocumentationEncoding(Doc);
++  if (RC && analyzeUTF8Text(Doc).Replacement > 0) {
++    if (auto Recovered =
++            recoverDocumentationFromRawComment(*RC, Ctx.getSourceManager())) {
++      TextStats Original = analyzeUTF8Text(Doc);
++      TextStats Candidate = analyzeUTF8Text(*Recovered);
++      if (Candidate.Replacement < Original.Replacement ||
++          Candidate.CJK > Original.CJK)
++        Doc = *Recovered;
++    }
++  }
++#else
+   // Clang requires source to be UTF-8, but doesn't enforce this in comments.
+   if (!llvm::json::isUTF8(Doc))
+     Doc = llvm::json::fixUTF8(Doc);
++#endif
+   return Doc;
+ }
+ 
+@@ -362,3 +560,4 @@ std::string getReturnType(const CodeCompletionString &CCS) {
+ 
+ } // namespace clangd
+ } // namespace clang
++
+diff --git a/clang-tools-extra/clangd/CodeCompletionStrings.h b/clang-tools-extra/clangd/CodeCompletionStrings.h
+index fa81ad64d..d42e6b771 100644
+--- a/clang-tools-extra/clangd/CodeCompletionStrings.h
++++ b/clang-tools-extra/clangd/CodeCompletionStrings.h
+@@ -15,6 +15,7 @@
+ #define LLVM_CLANG_TOOLS_EXTRA_CLANGD_CODECOMPLETIONSTRINGS_H
+ 
+ #include "clang/Sema/CodeCompleteConsumer.h"
++#include "llvm/ADT/StringRef.h"
+ 
+ namespace clang {
+ class ASTContext;
+@@ -35,6 +36,10 @@ std::string getDocComment(const ASTContext &Ctx,
+ /// Similar to getDocComment, but returns the comment for a NamedDecl.
+ std::string getDeclComment(const ASTContext &Ctx, const NamedDecl &D);
+ 
++/// Repairs documentation text encoding for Windows legacy codepages when
++/// mojibake slips through to clangd's display layer.
++std::string repairDocumentationEncoding(llvm::StringRef Doc);
++
+ /// Formats the signature for an item, as a display string and snippet.
+ /// e.g. for const_reference std::vector<T>::at(size_type) const, this returns:
+ ///   *Signature = "(size_type) const"
+@@ -71,3 +76,4 @@ std::string getReturnType(const CodeCompletionString &CCS);
+ } // namespace clang
+ 
+ #endif // LLVM_CLANG_TOOLS_EXTRA_CLANGD_CODECOMPLETIONSTRINGS_H
++
+diff --git a/clang-tools-extra/clangd/Hover.cpp b/clang-tools-extra/clangd/Hover.cpp
+index fab77af3e..81120c230 100644
+--- a/clang-tools-extra/clangd/Hover.cpp
++++ b/clang-tools-extra/clangd/Hover.cpp
+@@ -19,11 +19,13 @@
+ #include "Selection.h"
+ #include "SourceCode.h"
+ #include "SymbolDocumentation.h"
++#include "XRefs.h"
+ #include "clang-include-cleaner/Analysis.h"
+ #include "clang-include-cleaner/IncludeSpeller.h"
+ #include "clang-include-cleaner/Types.h"
+ #include "index/SymbolCollector.h"
+ #include "support/Markup.h"
++#include "support/Logger.h"
+ #include "support/Trace.h"
+ #include "clang/AST/ASTContext.h"
+ #include "clang/AST/ASTDiagnostic.h"
+@@ -795,18 +797,236 @@ HoverInfo evaluateMacroExpansion(unsigned int SpellingBeginOffset,
+   return HI;
+ }
+ 
+-/// Generate a \p Hover object given the macro \p MacroDecl.
+-HoverInfo getHoverContents(const DefinedMacro &Macro, const syntax::Token &Tok,
+-                           ParsedAST &AST) {
++constexpr unsigned MacroDocMaxLines = 32;
++constexpr size_t MacroDocMaxChars = 2048;
++
++unsigned findLineStartOffset(llvm::StringRef Buffer, unsigned Offset) {
++  while (Offset > 0 && Buffer[Offset - 1] != '\n' && Buffer[Offset - 1] != '\r')
++    --Offset;
++  return Offset;
++}
++
++std::optional<std::pair<unsigned, unsigned>>
++previousLineRange(llvm::StringRef Buffer, unsigned CurrentLineStart) {
++  if (CurrentLineStart == 0)
++    return std::nullopt;
++
++  unsigned End = CurrentLineStart;
++  while (End > 0 && (Buffer[End - 1] == '\n' || Buffer[End - 1] == '\r'))
++    --End;
++  if (End == 0)
++    return std::nullopt;
++
++  unsigned Start = End;
++  while (Start > 0 && Buffer[Start - 1] != '\n' && Buffer[Start - 1] != '\r')
++    --Start;
++  return std::make_pair(Start, End);
++}
++
++void trimEmptyDocLines(std::vector<std::string> &Lines) {
++  while (!Lines.empty() && llvm::StringRef(Lines.front()).trim().empty())
++    Lines.erase(Lines.begin());
++  while (!Lines.empty() && llvm::StringRef(Lines.back()).trim().empty())
++    Lines.pop_back();
++}
++
++std::string joinDocLines(const std::vector<std::string> &Lines) {
++  std::string Out;
++  for (llvm::StringRef Line : Lines) {
++    if (Out.size() >= MacroDocMaxChars)
++      break;
++    if (!Out.empty() && Out.size() < MacroDocMaxChars)
++      Out.push_back('\n');
++    size_t Remaining = MacroDocMaxChars - Out.size();
++    Out.append(Line.substr(0, Remaining));
++  }
++  return Out;
++}
++
++std::string formatLineCommentDoc(const std::vector<std::string> &RawLines) {
++  std::vector<std::string> Lines;
++  Lines.reserve(RawLines.size());
++  for (llvm::StringRef Raw : RawLines) {
++    llvm::StringRef T = Raw.trim();
++    if (!T.consume_front("//"))
++      continue;
++    if (!T.empty() && (T.front() == '/' || T.front() == '!'))
++      T = T.drop_front();
++    Lines.push_back(T.ltrim().str());
++  }
++  trimEmptyDocLines(Lines);
++  return joinDocLines(Lines);
++}
++
++std::string formatBlockCommentDoc(const std::vector<std::string> &RawLines) {
++  std::vector<std::string> Lines;
++  Lines.reserve(RawLines.size());
++  for (size_t I = 0; I < RawLines.size(); ++I) {
++    llvm::StringRef T = llvm::StringRef(RawLines[I]).trim();
++    if (I == 0 && T.consume_front("/*")) {
++      if (!T.empty() && (T.front() == '*' || T.front() == '!'))
++        T = T.drop_front();
++    }
++    if (I + 1 == RawLines.size() && T.ends_with("*/"))
++      T = T.drop_back(2).rtrim();
++    if (T.starts_with("*"))
++      T = T.drop_front().ltrim();
++    Lines.push_back(T.str());
++  }
++  trimEmptyDocLines(Lines);
++  return joinDocLines(Lines);
++}
++
++unsigned findLineEndOffset(llvm::StringRef Buffer, unsigned Offset) {
++  while (Offset < Buffer.size() && Buffer[Offset] != '\n' && Buffer[Offset] != '\r')
++    ++Offset;
++  return Offset;
++}
++
++std::string normalizeInlineLineComment(llvm::StringRef CommentText) {
++  llvm::StringRef T = CommentText.trim();
++  if (!T.empty() && (T.front() == '/' || T.front() == '!' || T.front() == '<'))
++    T = T.drop_front();
++  return T.ltrim().str();
++}
++
++std::string normalizeInlineBlockComment(llvm::StringRef CommentText) {
++  llvm::StringRef T = CommentText.trim();
++  if (!T.empty() && (T.front() == '*' || T.front() == '!' || T.front() == '<'))
++    T = T.drop_front();
++  return T.ltrim().str();
++}
++
++std::string extractInlineCommentFromLine(llvm::StringRef Line) {
++  bool InString = false;
++  bool InChar = false;
++  bool Escape = false;
++  for (size_t I = 0; I + 1 < Line.size(); ++I) {
++    char C = Line[I];
++    char N = Line[I + 1];
++    if (InString) {
++      if (Escape) {
++        Escape = false;
++      } else if (C == '\\') {
++        Escape = true;
++      } else if (C == '"') {
++        InString = false;
++      }
++      continue;
++    }
++    if (InChar) {
++      if (Escape) {
++        Escape = false;
++      } else if (C == '\\') {
++        Escape = true;
++      } else if (C == '\'') {
++        InChar = false;
++      }
++      continue;
++    }
++    if (C == '"') {
++      InString = true;
++      continue;
++    }
++    if (C == '\'') {
++      InChar = true;
++      continue;
++    }
++    if (C == '/' && N == '/') {
++      return normalizeInlineLineComment(Line.drop_front(I + 2));
++    }
++    if (C == '/' && N == '*') {
++      size_t End = Line.find("*/", I + 2);
++      llvm::StringRef Body =
++          End == llvm::StringRef::npos ? Line.drop_front(I + 2)
++                                       : Line.slice(I + 2, End);
++      return normalizeInlineBlockComment(Body);
++    }
++  }
++  return "";
++}
++
++std::string extractMacroInlineDocumentation(llvm::StringRef Buffer,
++                                            unsigned MacroOffset) {
++  unsigned LineStart = findLineStartOffset(Buffer, MacroOffset);
++  unsigned LineEnd = findLineEndOffset(Buffer, MacroOffset);
++  if (LineStart >= LineEnd)
++    return "";
++  llvm::StringRef Line = Buffer.slice(LineStart, LineEnd);
++  return extractInlineCommentFromLine(Line);
++}
++
++std::string extractMacroDocumentation(const SourceManager &SM,
++                                      SourceLocation MacroNameLoc) {
++  if (!MacroNameLoc.isFileID())
++    return "";
++  bool Invalid = false;
++  FileID FID = SM.getFileID(MacroNameLoc);
++  llvm::StringRef Buffer = SM.getBufferData(FID, &Invalid);
++  if (Invalid)
++    return "";
++
++  unsigned MacroOffset = SM.getFileOffset(MacroNameLoc);
++  std::string InlineDoc = extractMacroInlineDocumentation(Buffer, MacroOffset);
++  if (!InlineDoc.empty())
++    return repairDocumentationEncoding(InlineDoc);
++
++  unsigned CurrentLineStart = findLineStartOffset(Buffer, MacroOffset);
++  auto Prev = previousLineRange(Buffer, CurrentLineStart);
++  if (!Prev)
++    return repairDocumentationEncoding(InlineDoc);
++
++  llvm::StringRef PrevLine = Buffer.slice(Prev->first, Prev->second);
++  llvm::StringRef TrimmedPrev = PrevLine.trim();
++
++  std::vector<std::string> RawLines;
++  RawLines.reserve(MacroDocMaxLines);
++
++  if (TrimmedPrev.starts_with("//")) {
++    while (Prev && RawLines.size() < MacroDocMaxLines) {
++      llvm::StringRef Line = Buffer.slice(Prev->first, Prev->second);
++      llvm::StringRef Trimmed = Line.trim();
++      if (Trimmed.empty() || !Trimmed.starts_with("//"))
++        break;
++      RawLines.insert(RawLines.begin(), Line.str());
++      Prev = previousLineRange(Buffer, Prev->first);
++    }
++    std::string Doc = formatLineCommentDoc(RawLines);
++    return repairDocumentationEncoding(Doc.empty() ? InlineDoc : Doc);
++  }
++
++  if (TrimmedPrev.ends_with("*/")) {
++    bool SeenStart = false;
++    while (Prev && RawLines.size() < MacroDocMaxLines) {
++      llvm::StringRef Line = Buffer.slice(Prev->first, Prev->second);
++      llvm::StringRef Trimmed = Line.trim();
++      if (Trimmed.empty())
++        break;
++      RawLines.insert(RawLines.begin(), Line.str());
++      if (Trimmed.contains("/*")) {
++        SeenStart = true;
++        break;
++      }
++      Prev = previousLineRange(Buffer, Prev->first);
++    }
++    if (SeenStart)
++      return repairDocumentationEncoding(formatBlockCommentDoc(RawLines));
++  }
++
++  return repairDocumentationEncoding(InlineDoc);
++}
++
++/// Generate macro hover info without relying on an expansion token.
++HoverInfo getMacroHoverContents(const DefinedMacro &Macro, ParsedAST &AST) {
+   HoverInfo HI;
+   SourceManager &SM = AST.getSourceManager();
+   HI.Name = std::string(Macro.Name);
+   HI.Kind = index::SymbolKind::Macro;
+-  // FIXME: Populate documentation
+   // FIXME: Populate parameters
+ 
+   // Try to get the full definition, not just the name
+   SourceLocation StartLoc = Macro.Info->getDefinitionLoc();
++  HI.Documentation = extractMacroDocumentation(SM, StartLoc);
+   SourceLocation EndLoc = Macro.Info->getDefinitionEndLoc();
+   // Ensure that EndLoc is a valid offset. For example it might come from
+   // preamble, and source file might've changed, in such a scenario EndLoc still
+@@ -828,7 +1048,14 @@ HoverInfo getHoverContents(const DefinedMacro &Macro, const syntax::Token &Tok,
+                 .str();
+     }
+   }
++  return HI;
++}
+ 
++/// Generate a \p Hover object given the macro \p MacroDecl.
++HoverInfo getHoverContents(const DefinedMacro &Macro, const syntax::Token &Tok,
++                           ParsedAST &AST) {
++  HoverInfo HI = getMacroHoverContents(Macro, AST);
++  SourceManager &SM = AST.getSourceManager();
+   if (auto Expansion = AST.getTokens().expansionStartingAt(&Tok)) {
+     // We drop expansion that's longer than the threshold.
+     // For extremely long expansion text, it's not readable from hover card
+@@ -863,6 +1090,25 @@ HoverInfo getHoverContents(const DefinedMacro &Macro, const syntax::Token &Tok,
+   return HI;
+ }
+ 
++std::optional<DefinedMacro> lookupMacroByName(llvm::StringRef Name,
++                                              ParsedAST &AST) {
++  if (Name.empty())
++    return std::nullopt;
++  auto &PP = AST.getPreprocessor();
++  IdentifierInfo *II = PP.getIdentifierInfo(Name);
++  if (!II)
++    return std::nullopt;
++  auto MD = PP.getMacroDefinition(II);
++  const auto *MI = MD.getMacroInfo();
++  if (!MI)
++    return std::nullopt;
++  SourceLocation NameLoc = MI->getDefinitionLoc();
++  if (!NameLoc.isValid())
++    return std::nullopt;
++  NameLoc = translatePreamblePatchLocation(NameLoc, AST.getSourceManager());
++  return DefinedMacro{II->getName(), MI, NameLoc};
++}
++
+ std::string typeAsDefinition(const HoverInfo::PrintedType &PType) {
+   std::string Result;
+   llvm::raw_string_ostream OS(Result);
+@@ -1292,9 +1538,10 @@ void maybeAddUsedSymbols(ParsedAST &AST, HoverInfo &HI, const Inclusion &Inc) {
+ 
+ } // namespace
+ 
+-std::optional<HoverInfo> getHover(ParsedAST &AST, Position Pos,
+-                                  const format::FormatStyle &Style,
+-                                  const SymbolIndex *Index) {
++std::optional<HoverInfo> getHoverImpl(ParsedAST &AST, Position Pos,
++                                      const format::FormatStyle &Style,
++                                      const SymbolIndex *Index,
++                                      bool AllowHeuristicLookup) {
+   static constexpr trace::Metric HoverCountMetric(
+       "hover", trace::Metric::Counter, "case");
+   PrintingPolicy PP =
+@@ -1307,9 +1554,9 @@ std::optional<HoverInfo> getHover(ParsedAST &AST, Position Pos,
+   }
+   const auto &TB = AST.getTokens();
+   auto TokensTouchingCursor = syntax::spelledTokensTouching(*CurLoc, TB);
+-  // Early exit if there were no tokens around the cursor.
+-  if (TokensTouchingCursor.empty())
+-    return std::nullopt;
++  std::optional<SpelledWord> Word;
++  if (AllowHeuristicLookup)
++    Word = SpelledWord::touching(*CurLoc, TB, AST.getLangOpts());
+ 
+   // Show full header file path if cursor is on include directive.
+   for (const auto &Inc : AST.getIncludeStructure().MainFileIncludes) {
+@@ -1326,11 +1573,16 @@ std::optional<HoverInfo> getHover(ParsedAST &AST, Position Pos,
+     return HI;
+   }
+ 
++  if (TokensTouchingCursor.empty() && !Word)
++    return std::nullopt;
++
+   // To be used as a backup for highlighting the selected token, we use back as
+   // it aligns better with biases elsewhere (editors tend to send the position
+   // for the left of the hovered token).
+   CharSourceRange HighlightRange =
+-      TokensTouchingCursor.back().range(SM).toCharRange(SM);
++      TokensTouchingCursor.empty()
++          ? CharSourceRange::getCharRange(*CurLoc, *CurLoc)
++          : TokensTouchingCursor.back().range(SM).toCharRange(SM);
+   std::optional<HoverInfo> HI;
+   // Macros and deducedtype only works on identifiers and auto/decltype keywords
+   // respectively. Therefore they are only trggered on whichever works for them,
+@@ -1404,6 +1656,28 @@ std::optional<HoverInfo> getHover(ParsedAST &AST, Position Pos,
+       //  - built-in types
+     }
+   }
++  if (!HI && AllowHeuristicLookup && Word) {
++    if (const syntax::Token *NearbyIdent = findNearbyIdentifier(*Word, TB)) {
++      if (auto NearbyHI =
++              getHoverImpl(AST, sourceLocToPosition(SM, NearbyIdent->location()),
++                           Style, Index, /*AllowHeuristicLookup=*/false)) {
++        vlog("Found hover heuristically using nearby identifier {0}",
++             NearbyIdent->text(SM));
++        HI = std::move(NearbyHI);
++      }
++    }
++
++    if (!HI && Word->LikelyIdentifier) {
++      if (auto M = lookupMacroByName(Word->Text, AST)) {
++        HoverCountMetric.record(1, "macro-name-lookup");
++        HI = getMacroHoverContents(*M, AST);
++        HighlightRange = CharSourceRange::getCharRange(
++            Word->Location, Word->Location.getLocWithOffset(Word->Text.size()));
++        vlog("Found hover heuristically using macro lookup for {0}",
++             Word->Text);
++      }
++    }
++  }
+ 
+   if (!HI)
+     return std::nullopt;
+@@ -1423,6 +1697,13 @@ std::optional<HoverInfo> getHover(ParsedAST &AST, Position Pos,
+   return HI;
+ }
+ 
++std::optional<HoverInfo> getHover(ParsedAST &AST, Position Pos,
++                                  const format::FormatStyle &Style,
++                                  const SymbolIndex *Index) {
++  return getHoverImpl(AST, Pos, Style, Index,
++                      /*AllowHeuristicLookup=*/true);
++}
++
+ // Sizes (and padding) are shown in bytes if possible, otherwise in bits.
+ static std::string formatSize(uint64_t SizeInBits) {
+   uint64_t Value = SizeInBits % 8 == 0 ? SizeInBits / 8 : SizeInBits;
+@@ -1485,6 +1766,11 @@ void HoverInfo::providerToMarkupParagraph(markup::Document &Output) const {
+   DI.appendCode(Provider);
+ }
+ 
++void parseDocumentation(llvm::StringRef Input, markup::Document &Output);
++void parsePlainTextDocumentation(llvm::StringRef Input,
++                                 markup::Document &Output);
++bool shouldRenderPlainTextDocumentationAsCodeBlock(llvm::StringRef Input);
++
+ void HoverInfo::definitionScopeToMarkup(markup::Document &Output) const {
+   std::string Buffer;
+ 
+@@ -1577,8 +1863,8 @@ markup::Document HoverInfo::presentDoxygen() const {
+   // Put a linebreak after header to increase readability.
+   Output.addRuler();
+ 
+-  SymbolDocCommentVisitor SymbolDoc(Documentation, CommentOpts);
+-
++  std::string DisplayDocumentation = repairDocumentationEncoding(Documentation);
++  SymbolDocCommentVisitor SymbolDoc(DisplayDocumentation, CommentOpts);
+   if (SymbolDoc.hasBriefCommand()) {
+     if (Kind != index::SymbolKind::Parameter &&
+         Kind != index::SymbolKind::TemplateTypeParm)
+@@ -1746,8 +2032,19 @@ markup::Document HoverInfo::presentDefault() const {
+     calleeArgInfoToMarkupParagraph(Output.addParagraph());
+   }
+ 
+-  if (!Documentation.empty())
+-    parseDocumentation(Documentation, Output);
++  std::string DisplayDocumentation = repairDocumentationEncoding(Documentation);
++
++  if (!DisplayDocumentation.empty()) {
++    if (Config::current().Documentation.CommentFormat ==
++        Config::CommentFormatPolicy::PlainText) {
++      if (shouldRenderPlainTextDocumentationAsCodeBlock(DisplayDocumentation))
++        Output.addCodeBlock(DisplayDocumentation, "");
++      else
++        parsePlainTextDocumentation(DisplayDocumentation, Output);
++    } else {
++      parseDocumentation(DisplayDocumentation, Output);
++    }
++  }
+ 
+   if (!Definition.empty()) {
+     Output.addRuler();
+@@ -1831,6 +2128,48 @@ void parseDocumentationParagraph(llvm::StringRef Text, markup::Paragraph &Out) {
+   Out.appendText(Text);
+ }
+ 
++void parsePlainTextDocumentationParagraph(llvm::StringRef Text,
++                                          markup::Paragraph &Out) {
++  llvm::StringRef Line, Rest;
++  for (std::tie(Line, Rest) = Text.split('\n'); !(Line.empty() && Rest.empty());
++       std::tie(Line, Rest) = Rest.split('\n')) {
++    Out.appendText(Line);
++    if (!Rest.empty())
++      Out.appendText("  \n");
++  }
++}
++
++void parsePlainTextDocumentation(llvm::StringRef Input,
++                                 markup::Document &Output) {
++  llvm::StringRef Paragraph, Rest;
++  for (std::tie(Paragraph, Rest) = Input.split("\n\n");
++       !(Paragraph.empty() && Rest.empty());
++       std::tie(Paragraph, Rest) = Rest.split("\n\n")) {
++    if (!Paragraph.empty())
++      parsePlainTextDocumentationParagraph(Paragraph, Output.addParagraph());
++  }
++}
++
++bool shouldRenderPlainTextDocumentationAsCodeBlock(llvm::StringRef Input) {
++  if (!Input.contains('\n'))
++    return false;
++
++  llvm::StringRef Line, Rest = Input;
++  while (true) {
++    std::tie(Line, Rest) = Rest.split('\n');
++    llvm::StringRef Trimmed = Line.trim();
++    if (!Trimmed.empty()) {
++      if (Line.contains("  ") || Line.contains('\t') ||
++          Trimmed.starts_with("===") || Trimmed.starts_with("---") ||
++          Trimmed.starts_with("<Version>"))
++        return true;
++    }
++    if (Rest.empty())
++      break;
++  }
++  return false;
++}
++
+ void parseDocumentation(llvm::StringRef Input, markup::Document &Output) {
+   // A documentation string is treated as a sequence of paragraphs,
+   // where the paragraphs are separated by at least one empty line
+@@ -1872,3 +2211,6 @@ llvm::raw_ostream &operator<<(llvm::raw_ostream &OS,
+ 
+ } // namespace clangd
+ } // namespace clang
++
++
++
+diff --git a/clang-tools-extra/clangd/unittests/CodeCompletionStringsTests.cpp b/clang-tools-extra/clangd/unittests/CodeCompletionStringsTests.cpp
+index de5f533d3..54321a279 100644
+--- a/clang-tools-extra/clangd/unittests/CodeCompletionStringsTests.cpp
++++ b/clang-tools-extra/clangd/unittests/CodeCompletionStringsTests.cpp
+@@ -69,6 +69,24 @@ TEST_F(CompletionStringTest, GetDeclCommentBadUTF8) {
+             getDeclComment(AST.getASTContext(), findDecl(AST, "X")));
+ }
+ 
++#ifdef _WIN32
++TEST_F(CompletionStringTest, GetDeclCommentRepairsGBKMojibake) {
++  auto TU = TestTU::withCode("/*AI \xd4\xad\xca\xbc\xb2\xc9\xd1\xf9\xd6\xb5*/ struct X;");
++  auto AST = TU.build();
++  EXPECT_EQ("AI 原始采样值",
++            getDeclComment(AST.getASTContext(), findDecl(AST, "X")));
++}
++
++TEST_F(CompletionStringTest, GetFunctionDeclCommentRepairsGBKMojibake) {
++  auto TU = TestTU::withCode(
++      "/*Description: PID \xbd\xe1\xb9\xb9\xcc\xe5\xb3\xf5\xca\xbc\xbb\xaf*/\n"
++      "void PumpPidInit(void);");
++  auto AST = TU.build();
++  EXPECT_EQ("Description: PID 结构体初始化",
++            getDeclComment(AST.getASTContext(), findDecl(AST, "PumpPidInit")));
++}
++#endif
++
+ TEST_F(CompletionStringTest, MultipleAnnotations) {
+   Builder.AddAnnotation("Ano1");
+   Builder.AddAnnotation("Ano2");
+diff --git a/clang-tools-extra/clangd/unittests/HoverTests.cpp b/clang-tools-extra/clangd/unittests/HoverTests.cpp
+index b3d9ed54e..4ef681f4f 100644
+--- a/clang-tools-extra/clangd/unittests/HoverTests.cpp
++++ b/clang-tools-extra/clangd/unittests/HoverTests.cpp
+@@ -735,29 +735,117 @@ class Foo final {})cpp";
+         #define MACRO 41
+         int x = [[MAC^RO]];
+         )cpp",
++      [](HoverInfo &HI) {
++        HI.Name = "MACRO";
++        HI.Kind = index::SymbolKind::Macro;
++        HI.Value = "41 (0x29)";
++        HI.Type = "int";
++        HI.Definition = "#define MACRO 41\n\n"
++                        "// Expands to\n"
++                        "41";
++      }},
++
++      // object-like macro with inline line comment
++      {R"cpp(
++        #define AI_RAW_MAX (1000U) // AI sample max value
++        unsigned x = [[AI_RAW_^MAX]];
++        )cpp",
+        [](HoverInfo &HI) {
+-         HI.Name = "MACRO";
++         HI.Name = "AI_RAW_MAX";
++         HI.Kind = index::SymbolKind::Macro;
++         HI.Documentation = "AI sample max value";
++         HI.Value = "1000 (0x3e8)";
++         HI.Type = "unsigned int";
++         HI.Definition = "#define AI_RAW_MAX (1000U)\n\n"
++                         "// Expands to\n"
++                         "(1000U)";
++       }},
++
++      // object-like macro with inline block comment
++      {R"cpp(
++        #define RUN_CTRL_PERIOD 2 /* RunSrcDeal period, _ms */
++        int x = [[RUN_CTRL_^PERIOD]];
++        )cpp",
++       [](HoverInfo &HI) {
++         HI.Name = "RUN_CTRL_PERIOD";
++         HI.Kind = index::SymbolKind::Macro;
++         HI.Documentation = "RunSrcDeal period, _ms";
++         HI.Value = "2";
++         HI.Type = "int";
++         HI.Definition = "#define RUN_CTRL_PERIOD 2\n\n"
++                         "// Expands to\n"
++                         "2";
++       }},
++
++
++      // object-like macro with leading and inline comments prefers inline doc
++      {R"cpp(
++        // Sensor diagnostic constants
++        #define SENSOR_FAULT_SHIELD_ENABLE (1) // Sensor fault shield enable
++        int x = [[SENSOR_FAULT_SHIELD_EN^ABLE]];
++        )cpp",
++       [](HoverInfo &HI) {
++         HI.Name = "SENSOR_FAULT_SHIELD_ENABLE";
++         HI.Kind = index::SymbolKind::Macro;
++         HI.Documentation = "Sensor fault shield enable";
++         HI.Value = "1";
++         HI.Type = "int";
++         HI.Definition = "#define SENSOR_FAULT_SHIELD_ENABLE (1)\n\n"
++                         "// Expands to\n"
++                         "(1)";
++       }},
++      // object-like macro with line comments
++      {R"cpp(
++        // Macro doc line 1.
++        // Macro doc line 2.
++        #define MACRO_DOC 41
++        int x = [[MACRO_D^OC]];
++        )cpp",
++       [](HoverInfo &HI) {
++         HI.Name = "MACRO_DOC";
+          HI.Kind = index::SymbolKind::Macro;
++         HI.Documentation = "Macro doc line 1.\nMacro doc line 2.";
+          HI.Value = "41 (0x29)";
+          HI.Type = "int";
+-         HI.Definition = "#define MACRO 41\n\n"
++         HI.Definition = "#define MACRO_DOC 41\n\n"
+                          "// Expands to\n"
+                          "41";
+        }},
+ 
++      // object-like macro with block comment
++      {R"cpp(
++        /*
++         * Block macro doc line 1.
++         * Block macro doc line 2.
++         */
++        #define MACRO_BLOCK 7
++        int x = [[MACRO_B^LOCK]];
++        )cpp",
++      [](HoverInfo &HI) {
++        HI.Name = "MACRO_BLOCK";
++        HI.Kind = index::SymbolKind::Macro;
++        HI.Documentation = "Block macro doc line 1.\nBlock macro doc line 2.";
++        HI.Value = "7";
++        HI.Type = "int";
++        HI.Definition = "#define MACRO_BLOCK 7\n\n"
++                        "// Expands to\n"
++                        "7";
++      }},
++
+       // function-like macro
+       {R"cpp(
+         // Best MACRO ever.
+         #define MACRO(x,y,z) void foo(x, y, z)
+         [[MAC^RO]](int, double d, bool z = false);
+         )cpp",
+-       [](HoverInfo &HI) {
+-         HI.Name = "MACRO";
+-         HI.Kind = index::SymbolKind::Macro;
+-         HI.Definition = "#define MACRO(x, y, z) void foo(x, y, z)\n\n"
+-                         "// Expands to\n"
+-                         "void foo(int, double d, bool z = false)";
+-       }},
++      [](HoverInfo &HI) {
++        HI.Name = "MACRO";
++        HI.Kind = index::SymbolKind::Macro;
++        HI.Documentation = "Best MACRO ever.";
++        HI.Definition = "#define MACRO(x, y, z) void foo(x, y, z)\n\n"
++                        "// Expands to\n"
++                        "void foo(int, double d, bool z = false)";
++      }},
+ 
+       // nested macro
+       {R"cpp(
+@@ -2143,6 +2231,7 @@ TEST(Hover, All) {
+             HI.Value = "0";
+             HI.Type = "int";
+             HI.Kind = index::SymbolKind::Macro;
++            HI.Documentation = "Macro";
+             HI.Definition = "#define MACRO 0\n\n"
+                             "// Expands to\n"
+                             "0";
+@@ -2155,10 +2244,51 @@ TEST(Hover, All) {
+           [](HoverInfo &HI) {
+             HI.Name = "MACRO";
+             HI.Kind = index::SymbolKind::Macro;
++            HI.Documentation = "Macro";
+             HI.Definition = "#define MACRO 0";
+             // NOTE MACRO doesn't have expansion since it technically isn't
+             // expanded here
+           }},
++      {
++          R"cpp(
++            typedef unsigned char u8;
++            enum pump_ret_code_e {
++              PUMP_RET_DISABLED = 0U,
++              PUMP_RET_STOP = 1U,
++              PUMP_RET_RUN = 3U
++            };
++            #define PUMP_CMD_STOP ((u8)^[[PUMP_RET_STOP]])
++          )cpp",
++          [](HoverInfo &HI) {
++            HI.Name = "PUMP_RET_STOP";
++            HI.NamespaceScope = "";
++            HI.LocalScope = "pump_ret_code_e::";
++            HI.Definition = "PUMP_RET_STOP = 1U";
++            HI.Kind = index::SymbolKind::EnumConstant;
++            HI.Type = "enum pump_ret_code_e";
++            HI.Value = "1";
++          }},
++      {
++          R"cpp(
++            #define RUN_CTRL_PERIOD 2
++            typedef unsigned int u32;
++            #define PUMP_RUNTIME_TICK_PER_0P1H ((u32)(360000U / ^[[RUN_CTRL_PERIOD]]))
++          )cpp",
++          [](HoverInfo &HI) {
++            HI.Name = "RUN_CTRL_PERIOD";
++            HI.Kind = index::SymbolKind::Macro;
++            HI.Definition = "#define RUN_CTRL_PERIOD 2";
++          }},
++      {
++          R"cpp(
++            #define RUN_CTRL_PERIOD 2
++            // Refer to ^[[RUN_CTRL_PERIOD]] in documentation text.
++          )cpp",
++          [](HoverInfo &HI) {
++            HI.Name = "RUN_CTRL_PERIOD";
++            HI.Kind = index::SymbolKind::Macro;
++            HI.Definition = "#define RUN_CTRL_PERIOD 2";
++          }},
+       {
+           R"cpp(// Macro
+             #define MACRO {\
+@@ -2169,6 +2299,7 @@ TEST(Hover, All) {
+           [](HoverInfo &HI) {
+             HI.Name = "MACRO";
+             HI.Kind = index::SymbolKind::Macro;
++            HI.Documentation = "Macro";
+             HI.Definition =
+                 R"cpp(#define MACRO                                                                  \
+   {                                                                            \
+@@ -4397,6 +4528,70 @@ longer doc)"},
+   }
+ }
+ 
++TEST(Hover, PresentPlainTextDocumentationPreservesLines) {
++  HoverInfo HI;
++  HI.Kind = index::SymbolKind::Function;
++  HI.Name = "PumpPidInit";
++  HI.Documentation =
++      "Function : void\n"
++      "=================\n"
++      "Description: PID structure init\n"
++      "Inputs : PID pointer\n"
++      "Outputs : none";
++  HI.Definition = "void PumpPidInit(PUMP_PID_T *pPid)";
++
++  Config Cfg;
++  Cfg.Hover.ShowAKA = true;
++  Cfg.Documentation.CommentFormat = Config::CommentFormatPolicy::PlainText;
++  WithContextValue WithCfg(Config::Key, std::move(Cfg));
++
++  EXPECT_EQ(HI.present(MarkupKind::Markdown),
++            R"(### function `PumpPidInit`
++
++---
++```
++Function : void
++=================
++Description: PID structure init
++Inputs : PID pointer
++Outputs : none
++```
++
++---
++```cpp
++void PumpPidInit(PUMP_PID_T *pPid)
++```)" );
++}
++#ifdef _WIN32
++TEST(Hover, PresentPlainTextDocumentationRepairsGBKMojibake) {
++  HoverInfo HI;
++  HI.Kind = index::SymbolKind::Function;
++  HI.Name = "PumpPidInit";
++  HI.Documentation =
++      "Description: PID \xbd\xe1\xb9\xb9\xcc\xe5\xb3\xf5\xca\xbc\xbb\xaf";
++
++  Config Cfg;
++  Cfg.Hover.ShowAKA = true;
++  Cfg.Documentation.CommentFormat = Config::CommentFormatPolicy::PlainText;
++  WithContextValue WithCfg(Config::Key, std::move(Cfg));
++
++  auto Rendered = HI.present(MarkupKind::Markdown);
++  EXPECT_NE(Rendered.find("Description: PID 结构体初始化"), std::string::npos);
++}
++
++TEST(Hover, MacroInlineCommentRepairsGBKMojibake) {
++  Annotations T(
++      "#define SENSOR_FAULT_SHIELD_ENABLE (1) // AI \xd4\xad\xca\xbc\xb2\xc9\xd1\xf9\xd6\xb5\n"
++      "int x = [[SENSOR_FAULT_SHIELD_EN^ABLE]];\n");
++
++  auto AST = TestTU::withCode(T.code()).build();
++  auto H = getHover(AST, T.point(), format::getLLVMStyle(), nullptr);
++  ASSERT_TRUE(H);
++  EXPECT_EQ(H->Documentation, "AI 原始采样值");
++}
++#endif
++
++
+ TEST(Hover, ParseDocumentation) {
+   struct Case {
+     llvm::StringRef Documentation;
